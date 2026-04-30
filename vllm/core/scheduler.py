@@ -435,7 +435,7 @@ class Scheduler:
             version = "placeholder"
 
         BlockSpaceManagerImpl = BlockSpaceManager.get_block_space_manager_class(
-            version)
+            version) # BlockSpace Manager
 
         num_gpu_blocks = cache_config.num_gpu_blocks
         if num_gpu_blocks:
@@ -446,6 +446,7 @@ class Scheduler:
             num_cpu_blocks //= pipeline_parallel_size
 
         # Create the block space manager.
+        # block manager管理kv cache避免内存溢出
         self.block_manager = BlockSpaceManagerImpl(
             block_size=self.cache_config.block_size,
             num_gpu_blocks=num_gpu_blocks,
@@ -456,12 +457,15 @@ class Scheduler:
 
         # Sequence groups in the WAITING state.
         # Contain new prefill or preempted requests.
+        # 存放新到达的请求（处于 Prefill 阶段）或被抢占后需要重新计算（Recompute）的请求
         self.waiting: Deque[SequenceGroup] = deque()
         # Sequence groups in the RUNNING state.
         # Contain decode requests.
+        # 存放当前正在GPU上执行的请求（处于 Decode 阶段，或者开启 Chunked Prefill 时的部分 Prefill 阶段）
         self.running: Deque[SequenceGroup] = deque()
         # Sequence groups in the SWAPPED state.
         # Contain decode requests that are swapped out.
+        # 存放因为 GPU 内存不足而被换出到 CPU 内存的请求
         self.swapped: Deque[SequenceGroup] = deque()
         # Sequence groups finished requests ids since last step iteration.
         # It lets the model know that any state associated with these requests
@@ -646,7 +650,8 @@ class Scheduler:
         """Schedule sequence groups that are running.
 
         Running queue should include decode and chunked prefill requests.
-
+        在显存容量和计算预算（Budget）的双重限制下，决定哪些运行中的请求可以继续生成下一个 Token
+        （或继续进行下一块 Chunked Prefill），以及如果显存不够了，应该牺牲（抢占）哪些请求。
         Args:
             budget: The scheduling budget. The argument is in-place updated
                 when any decodes are preempted.
@@ -662,6 +667,7 @@ class Scheduler:
         Returns:
             SchedulerRunningOutputs.
         """
+        # 1. 从缓存池取出一个SchedulerRunningOutputs对象，并将其内部的列表全部清空
         ret: SchedulerRunningOutputs = self._scheduler_running_outputs_cache[
             self.cache_id].get_object()
         ret.blocks_to_swap_out.clear()
@@ -687,6 +693,8 @@ class Scheduler:
         preempted: List[SequenceGroup] = ret.preempted
         swapped_out: List[SequenceGroup] = ret.swapped_out
 
+        # 获取当前的running队列(存放着上一步还在GPU中活跃的请求)
+        # 函数会循环处理running中的每一个请求seq_group
         running_queue = self.running
         assert len(self._async_stopped) == 0
         while running_queue:
@@ -698,6 +706,10 @@ class Scheduler:
             #   2. If a sequence is running with non-chunked prefill, then
             #      there it's a decoding sequence, and the cached tokens info is
             #      irrelevant.
+            # 计算还需要多少Token
+            # 如果是正常的 Decode 阶段：通常 num_running_tokens = 1（因为每次生成一个词）
+            # 如果是开启了 Chunked Prefill 并且该请求还在 Prefill 阶段：它会根据当前剩余的全局 
+            # Budget（钱包里还剩多少钱）以及 partial_prefill_metadata（为了公平分配切块），计算出本次迭代能给这个请求再分多少个 token 的块 (Chunk size)。
             num_uncached_new_tokens, _ = \
                 self._get_num_new_uncached_and_cached_tokens(
                 seq_group,
@@ -708,6 +720,8 @@ class Scheduler:
             )
 
             num_running_tokens = num_uncached_new_tokens
+            # 如果 num_running_tokens == 0，说明当前的 SchedulingBudget（最大 token 限制）已经被前面的请求耗尽了，
+            # 无法再安排任何计算，直接跳出 while 循环，剩下的请求只能等下一次调度迭代。
             if num_running_tokens == 0:
                 # No budget => Stop
                 break
@@ -725,9 +739,11 @@ class Scheduler:
 
             # NOTE(woosuk): Preemption happens only when there is no available
             # slot to keep all the sequence groups in the RUNNING state.
+            # 检查Kv Cache显存容量
+            # 当前的 GPU 显存，是否还够为这个请求分配 num_running_tokens 个新的 KV Cache 物理槽位（Slots）
             while not self._can_append_slots(seq_group, enable_chunking):
                 budget.subtract_num_batched_tokens(seq_group.request_id,
-                                                   num_running_tokens)
+                                                   num_running_tokens) # 预算退回
                 num_running_seqs = seq_group.get_max_num_running_seqs()
                 budget.subtract_num_seqs(seq_group.request_id,
                                          num_running_seqs)
@@ -738,15 +754,16 @@ class Scheduler:
 
                 # Determine victim sequence
                 cont_loop = True
+                # 寻找牺牲者
                 if running_queue:
                     # Preempt the lowest-priority sequence group.
-                    victim_seq_group = running_queue.pop()
+                    victim_seq_group = running_queue.pop() # 从队列尾部移出
                 else:
                     # No other sequence group can be preempted.
                     # Preempt the current sequence group.
                     # Note: This is also where we stop this loop
                     # (since there is nothing else to preempt)
-                    victim_seq_group = seq_group
+                    victim_seq_group = seq_group # 队列空了只能干掉自己
                     cont_loop = False
 
                 # With async postprocessor, before preempting a sequence
@@ -765,6 +782,12 @@ class Scheduler:
 
                 # Do preemption
                 if do_preempt:
+                    # 执行抢占操作
+                    # 1. Swap (换出)：将受害者的 KV Cache 从 GPU 复制到 CPU 内存中。将请求放入 swapped_out 列表。
+                    # 这种方式保留了计算进度，但占用 CPU 内存且恢复时需要 PCI-e 带宽。
+                    # 2. Recompute (重计算)：直接暴力丢弃受害者的所有 KV Cache，将状态重置。
+                    # 将请求放入 preempted 列表（后续会被放回 waiting 队列头部）。
+                    # 这种方式省内存，但恢复时需要从头开始做一次极度昂贵的完整 Prefill。
                     preempted_mode = self._preempt(victim_seq_group,
                                                    blocks_to_swap_out)
                     if preempted_mode == PreemptionMode.RECOMPUTE:
@@ -774,23 +797,32 @@ class Scheduler:
 
                 if not cont_loop:
                     break
+                # 抢占掉一个受害者后，再次检查显存是否够当前 seq_group 运行。
+                # 如果还不够，继续抢占下一个受害者，直到腾出足够的空间为止（这就是为什么它是一个 while 循环）。
             else:
+                # 分配物理块：调用 BlockSpaceManager，真正地在物理内存表里为这个请求挂载新的 Slot 映射。
+                # （这里还会处理 Copy-on-Write 逻辑，比如 Beam Search 多个分支共享前缀，当需要写入新 token 时，
+                # 会触发复制，记录在 blocks_to_copy 里）。
+                # 将请求封装进ScheduledSequenceGroup
                 self._append_slots(seq_group, blocks_to_copy, enable_chunking)
-                is_prefill = seq_group.is_prefill()
-
+                is_prefill = seq_group.is_prefill() # 如果还是prefill(只有开启chunked prefill才会发生)
+                
                 scheduled_seq_group: ScheduledSequenceGroup = (
                     self._scheduled_seq_group_cache[
                         self.cache_id].get_object())
                 scheduled_seq_group.seq_group = seq_group
                 if is_prefill:
+                    # 放入prefill group
                     scheduled_seq_group.token_chunk_size = num_running_tokens
                     prefill_seq_groups.append(scheduled_seq_group)
                     ret.prefill_seq_groups_list.append(seq_group)
                 else:
+                    # 正常生成的阶段，放入decode_seq_group，块大小记为1
                     scheduled_seq_group.token_chunk_size = 1
                     decode_seq_groups.append(scheduled_seq_group)
                     ret.decode_seq_groups_list.append(seq_group)
 
+                # 预算扣除
                 budget.add_num_batched_tokens(seq_group.request_id,
                                               num_running_tokens)
                 # OPTIMIZATION:  Note that get_max_num_running_seqs is
@@ -803,9 +835,13 @@ class Scheduler:
                 if curr_loras is not None and seq_group.lora_int_id > 0:
                     curr_loras.add(seq_group.lora_int_id)
 
+        # 返回组装好的 SchedulerRunningOutputs 对象，里面清晰地记录了：
+        # 哪些请求可以继续做 Decode (decode_seq_groups)。
+        # 哪些请求可以继续做 Chunked Prefill (prefill_seq_groups)。
+        # 为了给他们腾位置，哪些请求被无情地丢弃了 (preempted)，哪些被赶回了 CPU (swapped_out)。
+        # 底层引擎需要做哪些内存操作（比如准备把哪些块 Swap 出去 blocks_to_swap_out，需要在 GPU 内做哪些复制 blocks_to_copy）。
         self._scheduler_running_outputs_cache[self.next_cache_id].reset()
         self._scheduled_seq_group_cache[self.next_cache_id].reset()
-
         return ret
 
     def _schedule_swapped(
@@ -1222,15 +1258,19 @@ class Scheduler:
         be swapped or preempted.
         """
         # Include running requests to the budget.
+        # 初始化Budget, 这个对象就像是当前调度步骤的钱包，限制了这次最多能处理多少个token和多少个并发序列
+        # 并把当前running队列中请求占用的序列树算入预算
         budget = SchedulingBudget(
             token_budget=self.scheduler_config.max_num_batched_tokens,
             max_num_seqs=self.scheduler_config.max_num_seqs,
         )
         # Make sure we include num running seqs before scheduling prefill,
         # so that we don't schedule beyond max_num_seqs for prefill.
+        # 遍历当前正在运行的队列, 将他们占用的序列数提前从预算中扣除
         for seq_group in self.running:
             budget.add_num_seqs(seq_group.request_id,
-                                seq_group.get_max_num_running_seqs())
+                                seq_group.get_max_num_running_seqs()) 
+        # 如果开启了LORA，会收集当前正在使用的LORA ID, 以确保不超过最大的LORA限制数量
         curr_loras = (set(
             seq_group.lora_int_id for seq_group in self.running
             if seq_group.lora_int_id > 0) if self.lora_enabled else None)
@@ -1240,11 +1280,17 @@ class Scheduler:
         swapped_in = SchedulerSwappedInOutputs.create_empty()
 
         # If any requests are swapped, prioritized swapped requests.
+        # 如果当前有被换出到 CPU 的请求（swapped 队列不为空）
+        # 调度器会拒绝调度任何新的 Prefill 请求。它必须先腾出资源把换出的请求恢复回来。
         if not self.swapped:
+            # 它会调用 _schedule_prefills 从 waiting 队列中取出新请求，尝试为它们的 Prompt 分配 KV Cache。
+            # 只要预算（Token数和序列数）和 GPU 显存允许，它会尽可能多地将新请求打包进这个 Batch。
             prefills = self._schedule_prefills(budget,
                                                curr_loras,
                                                enable_chunking=False)
 
+        # 如果当前没有调度任何新的 Prefill 请求，并且用户配置了基于优先级的调度策略 (policy="priority")
+        # 它会检查 waiting 队列中是否有高优先级的请求被低优先级的 running 请求阻塞。如果有，它会强制抢占低优先级的运行中请求。
         if len(prefills.seq_groups
                ) == 0 and self.scheduler_config.policy == "priority":
             self._schedule_priority_preemption(budget)
@@ -1252,15 +1298,27 @@ class Scheduler:
         # Don't schedule decodes if prefills are scheduled.
         # NOTE: If `_schedule_prefills` doesn't enable chunking, self.running
         # only contains decode requests, not chunked prefills.
+        # 如果在前一步成功调度了哪怕一个prefill请求，当前步骤绝不会调度任何Decode请求, 这就是所谓的prefill和decode不混合
+        # 一个 Batch 要么全是 Prefill，要么全是 Decode（可能包含 Swap-in 的 Decode）。
+        # 这主要是为了简化底层 Attention 算子的实现并最大化单次计算的吞吐量（但在长 Prompt 场景下会导致 Decode 延迟飙升，这也是后来引入 Chunked Prefill 的原因）。
         if len(prefills.seq_groups) == 0:
+            # 如果没有 Prefill 请求被调度，它会遍历 running 队列，
+            # 为每个正在生成的序列分配 1 个 Token 的 KV Cache 空间（因为是 Decode 阶段）。
+            # 触发抢占 (Preemption)：在遍历 running 队列时，
+            # 如果发现 GPU 显存不足以容纳下一个 Token，调度器就会触发抢占机制：
+            # 选择优先级最低（或最晚到达）的请求
+            # 将其 Swap（换出） 到 CPU 内存，或者直接 Recompute（丢弃并重新计算）。
             running_scheduled = self._schedule_running(budget,
                                                        curr_loras,
                                                        enable_chunking=False)
 
             # If any sequence group is preempted, do not swap in any sequence
             # group. because it means there's no slot for new running requests.
+            # 没有发生任何抢占（即所有 running 请求都成功分配了空间，说明显存还有富余），才会尝试执行换入操作。
             if (len(running_scheduled.preempted) +
                     len(running_scheduled.swapped_out) == 0):
+                # 调用 _schedule_swapped，尝试将之前因为显存不足被换出到 CPU 的请求
+                # （swapped 队列）重新加载回 GPU 显存，并加入到当前的 Decode Batch 中。
                 swapped_in = \
                     self._schedule_swapped(budget, curr_loras)
 
@@ -1268,9 +1326,12 @@ class Scheduler:
                 <= self.scheduler_config.max_num_batched_tokens)
         assert budget.num_curr_seqs <= self.scheduler_config.max_num_seqs
 
+        # 调度决策完成后, 调度器更具结果更新其内部的三个核心队列
         # Update waiting requests.
+        # 1. 将recompute抢占的请求放回等待队列的头部, 一遍下次优先处理
         self.waiting.extendleft(running_scheduled.preempted)
         # Update new running requests.
+        # 将新调度的prefill请求，成功继续decode的请求，以及成功swap_in的请求放入运行队列
         if len(prefills.seq_groups) > 0:
             self.running.extend([s.seq_group for s in prefills.seq_groups])
 
@@ -1281,6 +1342,7 @@ class Scheduler:
                 [s.seq_group for s in swapped_in.decode_seq_groups])
 
         # Update swapped requests.
+        # 将刚刚被 Swap-out 抢占的请求放入换出队列。
         self.swapped.extend(running_scheduled.swapped_out)
         preempted = len(running_scheduled.preempted) + len(
             running_scheduled.swapped_out)
@@ -1291,25 +1353,38 @@ class Scheduler:
         assert len(swapped_in.prefill_seq_groups) == 0
 
         # Merge lists
-        num_prefill_groups = len(prefills.seq_groups)
+        # 将当前调度周期内选出的各种请求（新 Prefill、正在运行的 Decode、刚换入的请求等）合并成一个统一的执行列表，
+        # 同时处理 prompt_embeds（提示词嵌入）特性的兼容性问题。
+        # vLLM 支持用户直接传入 prompt_embeds（已经过 Embedding 层的张量，通常用于多模态或特殊的投机解码）而不是常规的 Token IDs。
+        num_prefill_groups = len(prefills.seq_groups) # 合并后的序列
         ignored_seq_groups_for_embeds = list[SequenceGroup]()
+        # 当前步骤有prefill请求
         if num_prefill_groups > 0:
+            # 将调度的 Prefill 序列放到 scheduled_seq_groups 列表的最前面。
+            # 把正在运行（且没有被抢占）的 Decode 序列追加到后面。
+            # 注意： vLLM 的底层引擎（特别是 Attention 算子）通常要求在一个 Batch 中，所有的 Prefill 序列必须排在 Decode 序列的前面。
             scheduled_seq_groups = prefills.seq_groups
             scheduled_seq_groups.extend(running_scheduled.decode_seq_groups)
             ignored_seq_groups_for_embeds.clear()
         else:
+            # 场景B：当前步骤全是decode请求没有新的prefill
             scheduled_seq_groups = running_scheduled.decode_seq_groups
             if len(scheduled_seq_groups) > 0:
+                # 检查第一个请求是否使用了 prompt_embeds (即直接传入 embedding 向量而不是 token id)
                 using_prompt_embeds = scheduled_seq_groups[
                     0].seq_group.uses_prompt_embeds()
                 ignored_seq_groups_for_embeds.clear()
                 indices_ignored = list[int]()
+                # 遍历所有被调度的decode请求
                 for i, schedule_seq_group in enumerate(scheduled_seq_groups):
+                    # 如果当前请求的prompt_embeds使用状态和顶一个请求不一致
                     if using_prompt_embeds !=\
                         schedule_seq_group.seq_group.uses_prompt_embeds():
+                        # 把不一致的放入忽略列表
                         ignored_seq_groups_for_embeds.append(
                             schedule_seq_group.seq_group)
                         indices_ignored.append(i)
+                # 从计划执行的列表中剔除那些不一致的请求
                 if len(ignored_seq_groups_for_embeds) > 0:
                     scheduled_seq_groups = [
                         group for i, group in enumerate(scheduled_seq_groups)
@@ -1318,15 +1393,21 @@ class Scheduler:
             else:
                 ignored_seq_groups_for_embeds.clear()
 
+        # 将之前从 CPU 换回 GPU (swapped_in) 的 Decode 请求追加到执行列表中。同样保证了它们排在 Prefill 请求（如果有）的后面。
         scheduled_seq_groups.extend(swapped_in.decode_seq_groups)
 
+        # 收集当前 iteration 需要进行的内存块复制操作 (Copy-on-Write, Beam Search 中常见)。包含 Decode 阶段新分配的块复制，以及换入操作可能引发的块复制。
         blocks_to_copy = running_scheduled.blocks_to_copy
         blocks_to_copy.extend(swapped_in.blocks_to_copy)
 
+        # 收集所有在这一步被判定为“不可执行”的请求，统一放入 ignored_seq_groups 返回给引擎去清理状态并报错给用户
         ignored_seq_groups = prefills.ignored_seq_groups
         ignored_seq_groups.extend(ignored_seq_groups_for_embeds)
         ignored_seq_groups.extend(swapped_in.infeasible_seq_groups)
 
+        # 最后，将所有决定（要执行哪些序列、要换入哪些物理块、要换出哪些物理块、要复制哪些物理块等）打包成 SchedulerOutputs 对象返回。
+        # 这个对象随后会被传递给底层的 Worker（如 GPU 上的模型执行器）去真正执行前向传播和内存拷贝。
+        # scheduler_seq_groups=prefill、deocde、swap_in
         return SchedulerOutputs(
             scheduled_seq_groups=scheduled_seq_groups,
             num_prefill_groups=num_prefill_groups,
@@ -1354,6 +1435,7 @@ class Scheduler:
         prefill and decodes requests to the same batch, while it improves
         inter token latency because decodes requests don't need to be blocked
         by prefill requests.
+        它允许将一个超长的 Prompt 拆分成多个小块 (Chunks) 分批计算，并且允许正在 Decode 的请求和正在做 Chunked Prefill 的请求塞进同一个 Batch 中并行计算。
         """
         budget = SchedulingBudget(
             token_budget=self.scheduler_config.max_num_batched_tokens,
@@ -1365,6 +1447,8 @@ class Scheduler:
         swapped_in = SchedulerSwappedInOutputs.create_empty()
 
         # Create partial prefill metadata
+        # 统计当前会有多少个请求正在进行部分预填充
+        # 为了防止太多超长请求一直占用所有算力导致短请求饿死，调度器会限制并发进行 Partial Prefill 的数量
         partial_prefill_metadata = PartialPrefillMetadata.from_queues(
             running=self.running,
             waiting=self.waiting,
@@ -1372,6 +1456,10 @@ class Scheduler:
         )
 
         # Decoding should be always scheduled first by fcfs.
+        # 在这里，Decode 请求（以及正在做分块 Prefill 的请求）被最优先调度 (FCFS)。
+        # 调度器会遍历 running 队列，为所有的 Decode 请求分配 1 个 token 的空间。
+        # 对于 running 队列中那些还没做完 Prefill 的请求（即上一轮只算了一部分 Chunk），
+        # 此时会根据剩余的 token_budget，计算这一轮能给它再分配多少个 Token（即 token_chunk_size）。
         running_scheduled = self._schedule_running(
             budget,
             curr_loras,
@@ -1381,10 +1469,15 @@ class Scheduler:
 
         # Schedule swapped out requests.
         # If preemption happens, it means we don't have space for swap-in.
+        # 没有抢占和换出才进行换入
         if len(running_scheduled.preempted) + len(
                 running_scheduled.swapped_out) == 0:
             swapped_in = self._schedule_swapped(budget, curr_loras)
 
+        # 在 default 中，新 Prefill 是第一优先级的；在这里，它变成了最后优先级。
+        # 只有在前两步（Decode 和 Swap-in）把大部分资源占走后，如果 token_budget 还有剩余，调度器才会从 waiting 队列里拉取新请求进来。
+        # 拉取新请求时，它不需要一次性为整个 Prompt 分配所有 token。它只会根据剩余的 token_budget，截断一部分 prompt 送去计算（比如 prompt 有 4K，
+        # 但预算只剩 1K，那就只拿 1K 进去算，剩下的等下一个 iteration）。这就是 Chunked Prefill 的核心。
         prefills = self._schedule_prefills(
             budget,
             curr_loras,
@@ -1403,6 +1496,8 @@ class Scheduler:
         # By default, vLLM scheduler prioritizes prefills.
         # Once chunked prefill is enabled,
         # the policy is changed to prioritize decode requests.
+        # 合并队列并排序
+        # 更新running队列时, 它会做精心排序，底层 Attention 后端通常要求 Prefill 数据排在 Decode 数据前面送入算子。
         self.running.extend(
             [s.seq_group for s in swapped_in.decode_seq_groups])
         self.running.extend(
@@ -1415,6 +1510,8 @@ class Scheduler:
         # iteration when they have transitioned to the decode stage, they are
         # properly prioritized over sequences that are still in the prefill
         # stage.
+        # 对于并发的多个分块 Prefill 请求，它会用 _order_finishing_prefills_first 将**“本轮即将算完最后一块 prompt 的请求”排在“算不完还要等下一轮的请求”**前面。
+        # 这是为了确保算完的请求在下一轮能顺理成章地转入 Decode 阶段，获得高优先级。
         self.running.extend(
             self._order_finishing_prefills_first(
                 running_scheduled.prefill_seq_groups))

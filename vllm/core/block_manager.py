@@ -29,6 +29,7 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
     This class implements the design described in
     https://github.com/vllm-project/vllm/pull/3492.
 
+    预先分配kv cache block
     Lookahead slots
         The block manager has the notion of a "lookahead slot". These are slots
         in the KV cache that are allocated for a sequence. Unlike the other
@@ -68,11 +69,11 @@ class SelfAttnBlockSpaceManager(BlockSpaceManager):
         sliding_window: Optional[int] = None,
         enable_caching: bool = False,
     ) -> None:
-        self.block_size = block_size
+        self.block_size = block_size # 一个block的大小
         self.num_total_gpu_blocks = num_gpu_blocks
         self.num_total_cpu_blocks = num_cpu_blocks
 
-        self.sliding_window = sliding_window
+        self.sliding_window = sliding_window # 滑动窗口大小
         # max_block_sliding_window is the max number of blocks that need to be
         # allocated
         self.max_block_sliding_window = None
